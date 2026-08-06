@@ -675,6 +675,7 @@ def prepare_english_subtitle_urls(source_path, subtitle_tracks, bucket_hint, tmp
         srt_path = os.path.join(TEMP_FOLDER, f"{tmp_prefix}_sub{idx}.srt")
         sup_path = os.path.join(TEMP_FOLDER, f"{tmp_prefix}_sub{idx}.sup")
 
+        srt_err_msg = None
         try:
             # Fast path: source codec is already text-based (SRT/ASS/etc.)
             extract_subtitle_to_srt(source_path, sub["stream_index"], srt_path)
@@ -684,7 +685,8 @@ def prepare_english_subtitle_urls(source_path, subtitle_tracks, bucket_hint, tmp
             for url, host in hosted:
                 print(f"         [SUB] English subtitle #{idx+1} (srt) hosted via {host} -> {url}")
             continue
-        except Exception as srt_err:
+        except Exception as e:
+            srt_err_msg = str(e)
             safe_delete(srt_path)
 
         # Image-based track — OCR the whole episode file once, reuse the
@@ -726,7 +728,7 @@ def prepare_english_subtitle_urls(source_path, subtitle_tracks, bucket_hint, tmp
             for url, host in hosted:
                 print(f"         [SUB] English subtitle #{idx+1} (raw .sup, OCR failed) hosted via {host} -> {url}")
         except Exception as raw_err:
-            failures.append(f"track #{idx+1}: srt failed ({srt_err}); OCR failed ({whole_file_ocr_error}); raw backup failed ({raw_err})")
+            failures.append(f"track #{idx+1}: srt failed ({srt_err_msg}); OCR failed ({whole_file_ocr_error}); raw backup failed ({raw_err})")
             print(f"         [WARN] Could not prepare English subtitle #{idx+1} via any method")
         finally:
             safe_delete(sup_path)
