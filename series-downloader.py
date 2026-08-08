@@ -1,16 +1,13 @@
 #!/usr/bin/env python3
 """
-BEAM Series Downloader v3 — GitHub Actions Pipeline (Semaphore Optimized)
+BEAM Series Downloader v3 — GitHub Actions Pipeline (Semaphore + Filecode Tracking)
 =====================================================
-[Architecture Update v4]
-This version uses a Threaded Pipeline with a Disk Semaphore to maximize speed
-without breaking GitHub Actions storage limits.
-- Download, Process (OCR/Remux), and Upload run in fully decoupled parallel threads.
-- A Semaphore (DISK_LIMIT=2) acts as a bouncer, ensuring at most 2 large video 
-  files are on disk at any given moment.
-- For ZIPs, this means it extracts Ep1 and Ep2 instantly, then waits for Ep1 to 
-  finish uploading before extracting Ep3. This completely removes the ZIP bottleneck.
-- For SINGLEs, it downloads Ep1 and Ep2 simultaneously, pausing Ep3 until Ep1 uploads.
+[Architecture Update v5]
+- Uses Threaded Pipeline with Disk Semaphore (max 2 files on disk).
+- Tracks Vidara Filecodes for every uploaded video.
+- Writes filecodes to the Error column alongside subtitle backup links
+  in a compact format: E1 [FC:xyz123] Subs: url1 | url2
+  This allows for easy parsing by a separate script to attach subs later.
 """
 
 import os
@@ -515,17 +512,17 @@ def format_error(episode, language, stage, reason):
 
 
 # ============================================================================
-# PIPELINE WORKERS (SEMAPHORE OPTIMIZED)
+# PIPELINE WORKERS (SEMAPHORE OPTIMIZED + FILECODE TRACKING)
 # ============================================================================
 
-DISK_LIMIT = 2 # Max large files on disk simultaneously (prevents storage crashes while allowing parallel work)
+DISK_LIMIT = 2 # Max large files on disk simultaneously
 
 def processor_worker(Q_PROCESS, Q_UPLOAD):
     """Stage 2: Takes downloaded files, runs ffmpeg/OCR, passes to upload queue."""
     while True:
         task = Q_PROCESS.get()
         if task is None:
-            Q_UPLOAD.put(None) # Propagate stop signal
+            Q_UPLOAD.put(None)
             Q_PROCESS.task_done()
             break
             
@@ -550,15 +547,15 @@ def processor_worker(Q_PROCESS, Q_UPLOAD):
                 if t["language"] not in all_langs: all_langs.append(t["language"])
             folder_id = get_or_create_vidara_folder(series_name, season, quality, all_langs)
 
-            task["subtitle_notes"] = []
+            # Store sub links and failures separately so uploader can append filecodes
+            task["sub_links"] = []
             if subtitle_candidates:
-                links_all = []
                 for candidate in subtitle_candidates:
-                    links_all.extend(url for url, _host in candidate["hosts"])
-                if links_all:
-                    task["subtitle_notes"].append(f"E{episode}: " + " | ".join(links_all))
+                    task["sub_links"].extend(url for url, _host in candidate["hosts"])
+            
+            task["sub_failures"] = []
             for fail_reason in prep_failures:
-                task["subtitle_notes"].append(f"E{episode}: subtitle prep failed — {fail_reason}")
+                task["sub_failures"].append(fail_reason)
 
             task["output_files"] = []
             for track in audio_tracks:
@@ -580,13 +577,13 @@ def processor_worker(Q_PROCESS, Q_UPLOAD):
             task["error"] = f"Split/Process: {str(e)}"
             task["output_files"] = []
             
-        safe_delete(task["source_path"]) # Original downloaded file no longer needed
+        safe_delete(task["source_path"])
         Q_UPLOAD.put(task)
         Q_PROCESS.task_done()
 
 
 def uploader_worker(Q_UPLOAD, jwt, pipeline_sheet, pcol, row_completion, state_lock, sheet_lock, disk_semaphore):
-    """Stage 3: Uploads processed files to Vidara/BEAM in strict FIFO order."""
+    """Stage 3: Uploads processed files to Vidara/BEAM and records filecodes."""
     while True:
         task = Q_UPLOAD.get()
         if task is None:
@@ -596,23 +593,26 @@ def uploader_worker(Q_UPLOAD, jwt, pipeline_sheet, pcol, row_completion, state_l
         row_idx = task["row_idx"]
         failed = False
         error_msg = ""
-        notes = task.get("subtitle_notes", [])
+        notes = []
+        filecodes = []
+        beam_err_notes = []
         
         if task["status"] == "processed":
             try:
                 for out_file in task["output_files"]:
                     try:
                         video_url, filecode = upload_to_vidara(out_file["path"], out_file["name"], out_file["folder_id"])
+                        if filecode: filecodes.append(filecode)
                         try:
                             beam_upsert(jwt, task["tmdb_id"], task["season"], task["episode"], task["quality"], out_file["lang"], video_url)
                         except Exception as beam_err:
-                            notes.append(f"E{task['episode']} {out_file['lang']}: live ({video_url}) DB-pending — {beam_err}")
+                            beam_err_notes.append(f"E{task['episode']} {out_file['lang']}: live ({video_url}) DB-pending — {beam_err}")
                             print(f"         [WARN] BEAM registration failed for E{task['episode']} {out_file['lang']}, video stays live: {beam_err}")
                         print(f"         [OK] S{int(task['season']):02d}E{int(task['episode']):02d} {out_file['lang']} uploaded ({video_url}).")
                     except Exception as e:
                         raise Exception(f"[E{task['episode']} / {out_file['lang']}] {e}")
                     finally:
-                        safe_delete(out_file["path"]) # Clean up uploaded file immediately
+                        safe_delete(out_file["path"])
             except Exception as e:
                 failed = True
                 error_msg = f"Upload: {str(e)}"
@@ -620,12 +620,21 @@ def uploader_worker(Q_UPLOAD, jwt, pipeline_sheet, pcol, row_completion, state_l
             failed = True
             error_msg = task.get("error", "Unknown processing error")
             
-        # Clean up any partial files just in case
         for out_file in task.get("output_files", []):
             safe_delete(out_file["path"])
             
-        # Release the disk semaphore! This tells the main thread it is safe to download/extract another file.
         disk_semaphore.release()
+        
+        # Construct neat notes with filecodes for later subtitle attachment
+        ep_num = task['episode']
+        fc_str = ",".join(filecodes) if filecodes else "N/A"
+        
+        if task.get("sub_links"):
+            notes.append(f"E{ep_num} [FC:{fc_str}] Subs: " + " | ".join(task["sub_links"]))
+        for fail_reason in task.get("sub_failures", []):
+            notes.append(f"E{ep_num} [FC:{fc_str}] Sub Prep Failed: {fail_reason}")
+            
+        notes.extend(beam_err_notes)
             
         with state_lock:
             state = row_completion[row_idx]
@@ -652,7 +661,7 @@ def uploader_worker(Q_UPLOAD, jwt, pipeline_sheet, pcol, row_completion, state_l
 
 def main():
     print("=" * 60)
-    print("BEAM SERIES DOWNLOADER v3 (SEMAPHORE OPTIMIZED) — STARTING")
+    print("BEAM SERIES DOWNLOADER v3 (SEMAPHORE + FC TRACKING) — STARTING")
     print("=" * 60)
 
     raw_json_str = os.environ.get("GOOGLE_SHEETS_JSON")
@@ -717,21 +726,18 @@ def main():
 
     touched_groups = set()
     
-    # Pipeline state
-    Q_PROCESS = queue.Queue() # Infinite size, disk space is regulated by the semaphore
+    Q_PROCESS = queue.Queue()
     Q_UPLOAD = queue.Queue()
     row_completion = {}
     state_lock = threading.Lock()
     sheet_lock = threading.Lock()
-    disk_semaphore = threading.Semaphore(DISK_LIMIT) # The bouncer that prevents storage crashes
+    disk_semaphore = threading.Semaphore(DISK_LIMIT)
 
-    # Start background workers
     proc_thread = threading.Thread(target=processor_worker, args=(Q_PROCESS, Q_UPLOAD), daemon=True)
     up_thread = threading.Thread(target=uploader_worker, args=(Q_UPLOAD, jwt, pipeline_sheet, pcol, row_completion, state_lock, sheet_lock, disk_semaphore), daemon=True)
     proc_thread.start()
     up_thread.start()
 
-    # Stage 1: Main thread acts as the Downloader
     for row in pipeline_rows:
         row_idx = row["_row_idx"]
         status = str(row.get("DOWNLOAD_STATUS", "")).strip().lower()
@@ -764,7 +770,6 @@ def main():
             guessed_name = os.path.basename(link.split('?')[0]) or f"ep{episode}.mkv"
             temp_path = os.path.join(TEMP_FOLDER, f"{tmdb_id}_S{season}E{episode}_{quality}_{guessed_name}")
             
-            # Acquire 1 permit for the downloaded file
             disk_semaphore.acquire()
             
             if download_file(link, temp_path):
@@ -773,10 +778,10 @@ def main():
                     "season": season, "episode": episode, "quality": quality, "link_type": "SINGLE",
                     "source_path": temp_path
                 }
-                Q_PROCESS.put(task) # Will block if queue is full, protecting storage
+                Q_PROCESS.put(task)
             else:
                 safe_delete(temp_path)
-                disk_semaphore.release() # Release permit since download failed and file is gone
+                disk_semaphore.release()
                 with state_lock:
                     row_completion[row_idx]["done"] = 1
                     row_completion[row_idx]["failed"] = 1
@@ -787,12 +792,11 @@ def main():
         elif link_type == "ZIP":
             zip_path = os.path.join(TEMP_FOLDER, f"{tmdb_id}_S{season}_{quality}.zip")
             
-            # Acquire 1 permit for the ZIP file itself
             disk_semaphore.acquire()
             
             if not download_file(link, zip_path) or not zipfile.is_zipfile(zip_path):
                 safe_delete(zip_path)
-                disk_semaphore.release() # Release ZIP permit
+                disk_semaphore.release()
                 with state_lock:
                     row_completion[row_idx]["done"] = 1
                     row_completion[row_idx]["failed"] = 1
@@ -817,8 +821,6 @@ def main():
                         entry_basename = os.path.basename(entry.filename)
                         extract_target = os.path.join(TEMP_FOLDER, f"zipentry_{tmdb_id}_{quality}_{pos}_{entry_basename}")
                         
-                        # Acquire 1 permit for the extracted file. 
-                        # If 2 files are already being processed, this blocks until one finishes uploading.
                         disk_semaphore.acquire()
                         
                         with archive.open(entry) as src, open(extract_target, "wb") as dst:
@@ -835,26 +837,19 @@ def main():
                 with state_lock:
                     state = row_completion[row_idx]
                     state["failed"] += 1
-                    state["done"] = state["total"] # Force completion to trigger sheet update
+                    state["done"] = state["total"]
                     state["notes"].append(format_error(None, None, "ZIP Read", str(e)))
-                # If zip fails, we must release the permits for the files that never got created
-                # The easiest way is to check how many were left to process
-                # But since we don't know, we just release the ZIP permit and let the uploader handle the rest
             finally:
                 safe_delete(zip_path)
-                disk_semaphore.release() # Release the ZIP file permit
+                disk_semaphore.release()
 
-    # Wait for queues to empty
     Q_PROCESS.join()
     Q_UPLOAD.join()
     
-    # Stop workers
     Q_PROCESS.put(None)
     proc_thread.join()
-    # uploader_worker stops itself when it sees None from processor
     up_thread.join()
 
-    # ---- Recompute Master quality status from ALL matching Pipeline rows ----
     print(f"\n{'='*60}\nSyncing Master statuses...\n{'='*60}")
 
     pipeline_values_fresh = pipeline_sheet.get_all_values()
@@ -885,7 +880,6 @@ def main():
             master_sheet.update_cell(master_row_idx, status_col, agg)
             print(f"  Master ({tmdb_id}, S{season}, {quality}) -> {agg}")
 
-    # ---- Archive rollup ----
     print(f"\n{'='*60}\nChecking rows for archiving...\n{'='*60}")
 
     master_values_fresh = master_sheet.get_all_values()
