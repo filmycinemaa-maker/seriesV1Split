@@ -2,12 +2,6 @@
 """
 BEAM Series Downloader v3 — GitHub Actions Pipeline (Semaphore + Filecode Tracking)
 =====================================================
-[Architecture Update v5]
-- Uses Threaded Pipeline with Disk Semaphore (max 2 files on disk).
-- Tracks Vidara Filecodes for every uploaded video.
-- Writes filecodes to the Error column alongside subtitle backup links
-  in a compact format: E1 [FC:xyz123] Subs: url1 | url2
-  This allows for easy parsing by a separate script to attach subs later.
 """
 
 import os
@@ -547,7 +541,6 @@ def processor_worker(Q_PROCESS, Q_UPLOAD):
                 if t["language"] not in all_langs: all_langs.append(t["language"])
             folder_id = get_or_create_vidara_folder(series_name, season, quality, all_langs)
 
-            # Store sub links and failures separately so uploader can append filecodes
             task["sub_links"] = []
             if subtitle_candidates:
                 for candidate in subtitle_candidates:
@@ -625,7 +618,6 @@ def uploader_worker(Q_UPLOAD, jwt, pipeline_sheet, pcol, row_completion, state_l
             
         disk_semaphore.release()
         
-        # Construct neat notes with filecodes for later subtitle attachment
         ep_num = task['episode']
         fc_str = ",".join(filecodes) if filecodes else "N/A"
         
@@ -814,6 +806,9 @@ def main():
                     ]
                     video_entries.sort(key=lambda f: natural_sort_key(f.filename))
                     
+                    if not video_entries:
+                        raise Exception("No valid video files found inside ZIP.")
+                        
                     with state_lock:
                         row_completion[row_idx]["total"] = len(video_entries)
                         
@@ -823,8 +818,13 @@ def main():
                         
                         disk_semaphore.acquire()
                         
-                        with archive.open(entry) as src, open(extract_target, "wb") as dst:
-                            shutil.copyfileobj(src, dst)
+                        try:
+                            with archive.open(entry) as src, open(extract_target, "wb") as dst:
+                                shutil.copyfileobj(src, dst)
+                        except Exception as extract_err:
+                            disk_semaphore.release()
+                            safe_delete(extract_target)
+                            raise Exception(f"Failed to extract {entry_basename}: {extract_err}")
                             
                         ep_num = get_episode_number_from_filename(entry_basename, fallback_ep=pos)
                         task = {
@@ -839,6 +839,9 @@ def main():
                     state["failed"] += 1
                     state["done"] = state["total"]
                     state["notes"].append(format_error(None, None, "ZIP Read", str(e)))
+                with sheet_lock:
+                    pipeline_sheet.update_cell(row_idx, pcol["DOWNLOAD_STATUS"], "Failed")
+                    pipeline_sheet.update_cell(row_idx, pcol["Error"], format_error(None, None, "ZIP Read", str(e)))
             finally:
                 safe_delete(zip_path)
                 disk_semaphore.release()
