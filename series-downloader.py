@@ -175,7 +175,8 @@ def inspect_tracks(file_path, tmdb_id=None):
         elif track.track_type == "Text":
             lang = normalize_subtitle_lang(track.language, getattr(track, "language_full", None))
             sub_fmt = str(getattr(track, "format", "")).lower()
-            subtitle_tracks.append({"stream_index": sub_pos, "language": lang, "format": sub_fmt})
+            sub_codec = str(getattr(track, "codecid", "")).lower()
+            subtitle_tracks.append({"stream_index": sub_pos, "language": lang, "format": sub_fmt, "codec": sub_codec})
             sub_pos += 1
 
     if not audio_tracks:
@@ -209,11 +210,19 @@ def remux_single_audio(source_path, output_path, audio_track, subtitle_tracks, s
             # Forcing 'srt' encoder crashes with ENOSYS on some FFmpeg builds.
             cmd += [f"-c:s:{len(mapped_subs)-1}", "copy"]
         else:
-            fmt = sub.get("format", "")
-            # MKV does not support mov_text/tx3g subtitles.
-            # If we try to copy them, ffmpeg crashes. Skip them.
-            if "tx3g" in fmt or "tim3g" in fmt or "mov_text" in fmt or "quicktime" in fmt:
+            fmt = sub.get("format", "").lower()
+            codec = sub.get("codec", "").lower()
+            # MKV natively supports: subrip (srt), ass, ssa, pgs (pgssub), vobsub (dvd_subtitle).
+            # It does NOT support mov_text/tx3g (codec 94213) or sometimes webvtt.
+            # If we try to copy unsupported codecs, ffmpeg crashes.
+            is_safe = any(s in fmt or s in codec for s in [
+                "subrip", "srt", "utf-8", "ass", "ssa", "pgs", "pgssub", "hdmv", "vobsub", "dvd_subtitle", "s_text", "s_hdmv"
+            ])
+            
+            if not is_safe:
+                print(f"         [WARN] Skipping unsupported subtitle format for MKV: {fmt or codec or 'Unknown'}")
                 continue
+                
             mapped_subs.append(sub)
             cmd += ["-map", f"0:s:{sub['stream_index']}"]
 
