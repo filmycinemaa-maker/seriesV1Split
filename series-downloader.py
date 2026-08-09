@@ -169,8 +169,13 @@ def inspect_tracks(file_path, tmdb_id=None):
 
     for track in media.tracks:
         if track.track_type == "Audio":
-            lang = normalize_audio_lang(track.language, getattr(track, "language_full", None), override_map)
-            audio_tracks.append({"stream_index": audio_pos, "language": lang})
+            title = str(getattr(track, "title", "")).lower()
+            # Filter out commentary tracks
+            if any(kw in title for kw in ["commentary", "director", "descriptive", "visual impairment", "dvs"]):
+                print(f"         [PROC] Skipping commentary/descriptive audio track: {title or 'Unknown Title'}")
+            else:
+                lang = normalize_audio_lang(track.language, getattr(track, "language_full", None), override_map)
+                audio_tracks.append({"stream_index": audio_pos, "language": lang})
             audio_pos += 1
         elif track.track_type == "Text":
             lang = normalize_subtitle_lang(track.language, getattr(track, "language_full", None))
@@ -206,15 +211,10 @@ def remux_single_audio(source_path, output_path, audio_track, subtitle_tracks, s
         if sub["stream_index"] in override_input_idx:
             mapped_subs.append(sub)
             cmd += ["-map", f"{override_input_idx[sub['stream_index']]}:0"]
-            # Use copy because the input is already SRT text. 
-            # Forcing 'srt' encoder crashes with ENOSYS on some FFmpeg builds.
             cmd += [f"-c:s:{len(mapped_subs)-1}", "copy"]
         else:
             fmt = sub.get("format", "").lower()
             codec = sub.get("codec", "").lower()
-            # MKV natively supports: subrip (srt), ass, ssa, pgs (pgssub), vobsub (dvd_subtitle).
-            # It does NOT support mov_text/tx3g (codec 94213) or sometimes webvtt.
-            # If we try to copy unsupported codecs, ffmpeg crashes.
             is_safe = any(s in fmt or s in codec for s in [
                 "subrip", "srt", "utf-8", "ass", "ssa", "pgs", "pgssub", "hdmv", "vobsub", "dvd_subtitle", "s_text", "s_hdmv"
             ])
@@ -571,8 +571,14 @@ def processor_worker(Q_PROCESS, Q_UPLOAD):
                 task["sub_failures"].append(fail_reason)
 
             task["output_files"] = []
+            seen_langs = set()
             for track in audio_tracks:
                 lang = track["language"]
+                if lang in seen_langs:
+                    print(f"         [PROC] Skipping duplicate audio language for E{episode}: {lang}")
+                    continue
+                seen_langs.add(lang)
+                
                 output_name = build_filename(series_name, season, episode, quality, lang)
                 output_path = os.path.join(OUTPUT_FOLDER, output_name)
                 
