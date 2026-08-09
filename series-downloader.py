@@ -174,7 +174,8 @@ def inspect_tracks(file_path, tmdb_id=None):
             audio_pos += 1
         elif track.track_type == "Text":
             lang = normalize_subtitle_lang(track.language, getattr(track, "language_full", None))
-            subtitle_tracks.append({"stream_index": sub_pos, "language": lang})
+            sub_fmt = str(getattr(track, "format", "")).lower()
+            subtitle_tracks.append({"stream_index": sub_pos, "language": lang, "format": sub_fmt})
             sub_pos += 1
 
     if not audio_tracks:
@@ -199,18 +200,28 @@ def remux_single_audio(source_path, output_path, audio_track, subtitle_tracks, s
 
     cmd += ["-map", "0:v:0", "-map", f"0:a:{audio_stream_index}"]
 
+    mapped_subs = []
     for sub in subtitle_tracks:
         if sub["stream_index"] in override_input_idx:
+            mapped_subs.append(sub)
             cmd += ["-map", f"{override_input_idx[sub['stream_index']]}:0"]
+            # Use copy because the input is already SRT text. 
+            # Forcing 'srt' encoder crashes with ENOSYS on some FFmpeg builds.
+            cmd += [f"-c:s:{len(mapped_subs)-1}", "copy"]
         else:
+            fmt = sub.get("format", "")
+            # MKV does not support mov_text/tx3g subtitles.
+            # If we try to copy them, ffmpeg crashes. Skip them.
+            if "tx3g" in fmt or "tim3g" in fmt or "mov_text" in fmt or "quicktime" in fmt:
+                continue
+            mapped_subs.append(sub)
             cmd += ["-map", f"0:s:{sub['stream_index']}"]
 
     cmd += ["-c", "copy", "-map_chapters", "-1"]
     cmd += ["-metadata:s:a:0", f"language={audio_iso3}"]
-    for out_idx, sub in enumerate(subtitle_tracks):
+    
+    for out_idx, sub in enumerate(mapped_subs):
         sub_iso3 = iso3_for_language(sub["language"])
-        if sub["stream_index"] in override_input_idx:
-            cmd += [f"-c:s:{out_idx}", "srt"]
         cmd += [f"-metadata:s:s:{out_idx}", f"language={sub_iso3}"]
 
     cmd.append(str(output_path))
